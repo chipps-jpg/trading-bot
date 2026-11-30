@@ -205,6 +205,16 @@ def fmt_strike(s):
 FEE_PER_CONTRACT = 0.65   # Fidelity commission per contract, each way - change if yours differs
 
 
+# cheap option mode v1
+CHEAP_PX = 0.50      # options bought under this price get a wider stop alert: spread and fees alone are 20%+ of the price
+CHEAP_STOP = -0.40
+
+
+def stop_for(p):
+    s = p.get("stop", STOP)
+    return min(s, CHEAP_STOP) if p.get("entry", 1) < CHEAP_PX else s
+
+
 def net_pct_usd(entry, price, qty):
     """P/L after fees on both the buy and the sell: (pct, dollars)."""
     cost = entry * qty * 100 + FEE_PER_CONTRACT * qty
@@ -501,7 +511,7 @@ def rule_warnings(t, n):
     px = t.get("price")
     if px and px < 0.50:
         w.append(f"Cheap option (${px:.2f}): fees eat about {200 * FEE_PER_CONTRACT / (px * 100):.0f}% round trip "
-                 f"and one 1-cent tick moves it {1 / (px * 100) * 100:.0f}%. Stops will whipsaw.")
+                 f"and one 1-cent tick moves it {1 / (px * 100) * 100:.0f}%. The stop alert is widened to -40% for these.")
     if t["ticker"] not in WATCHLIST:
         bad = oneoff_problems(t)
         if bad:
@@ -925,6 +935,7 @@ buy SPY 750C 5/22 x5 @4.10
 sell SPY 750C @4.80        (all, or add x2 for part)
 list    - open positions + P/L
 favorites NVDA SPY - the 2 or 3 tickers to follow closely (no words = show them)
+mute ADT / unmute ADT - silence stop, profit and live alerts for one position (mute all = everything)
 nvda    - NVDA buy / don't buy
 spy     - hot buy check + best contracts
 pick XYZ - the specific call to buy (strike, date, size, stop)
@@ -1012,7 +1023,7 @@ def cmd_buy(words):
         save_positions(pos)
         log_trade("buy", pid, t["qty"], t["price"])
         log_rules(pid, warnings)
-    _stop = p.get("stop", STOP)
+    _stop = stop_for(p)
     _tg = (p.get("targets") or [0.20])[0] if p.get("swing") else 0.20
     msg = (f"{note}\nStop alert at {level_price(p['entry'], _stop):.2f} ({_stop:.0%} after fees)"
            f" | +{_tg:.0%} at {level_price(p['entry'], _tg):.2f}")
@@ -1080,10 +1091,40 @@ def position_lines(pos, cache):
         if mid:
             pct, usd = net_pct_usd(p["entry"], mid, p["qty"])
             lines.append(f"{p['id']} x{p['qty']} @ {p['entry']:.2f} -> {mid:.2f} bid "
-                         f"{pct:+.0%} ({'+' if usd >= 0 else '-'}${abs(usd):,.0f}) | {dte}d left")
+                         f"{pct:+.0%} ({'+' if usd >= 0 else '-'}${abs(usd):,.0f}) | {dte}d left"
+                         + (" | MUTED" if p.get("muted") else ""))
         else:
             lines.append(f"{p['id']} x{p['qty']} @ {p['entry']:.2f} -> no quote | {dte}d left")
     return lines
+
+
+# mute v1
+def cmd_mute(words, on=True):
+    """mute ADT / unmute ADT / mute all / unmute all / mute (shows what is muted)."""
+    with lock:
+        pos = load_positions()
+        if not words:
+            m = [p["id"] for p in pos if p.get("muted")]
+            reply("Muted: " + (", ".join(m) if m else "nothing") +
+                  "\nmute ADT = no stop / profit / live alerts for it. unmute ADT turns them back on.")
+            return
+        w = words[0].upper()
+        hits = pos if w == "ALL" else [p for p in pos if p["ticker"] == w]
+        if not hits:
+            raise ValueError(f"no open {w} position")
+        for p in hits:
+            if on:
+                p["muted"] = True
+            else:
+                p.pop("muted", None)
+                p["stop_last"], p["soft"] = None, []
+        save_positions(pos)
+    ids = ", ".join(p["id"] for p in hits)
+    if on:
+        reply(f"MUTED: {ids}\nNo stop, profit or live stock-move alerts for it. I still send expiry and Friday get-flat "
+              f"reminders. 'unmute {w.lower()}' turns alerts back on.")
+    else:
+        reply(f"Alerts back on for {ids}.")
 
 
 def cmd_list(_):
@@ -1381,8 +1422,150 @@ def cmd_favorites(words):
     reply("Following closely: " + ", ".join(tk) + "\nThe news scanner picks this up on its next pass.")
 
 
+# opportunities v1
+OPP_MIN_MOVE = 0.01      # at least 1% on the day
+OPP_MAX_MOVE = 0.08      # past this it is chasing
+OPP_MIN_VOLX = 1.5       # volume vs normal for this time of day
+OPP_MIN_PRICE = 10.0
+OPP_MIN_AVGVOL = 1_000_000
+OPP_MAX_TICKERS = 40
+
+
+def _opp_universe(extra):
+    """Your favorites, anything you typed, then tickers with real news or a signal in the last 2 days."""
+    cutoff = (now() - timedelta(days=2)).date().isoformat()
+    order = list(extra) + sorted(WATCHLIST)
+    try:
+        for r in _outcomes():
+            if (r.get("date", "") >= cutoff and r.get("direction") in ("bullish", "bearish")
+                    and int(float(r.get("strength") or 1)) >= 2 and r.get("ticker")):
+                order.append(r["ticker"])
+    except Exception as e:
+        print(f"[opps] news: {e}")
+    try:
+        with open(os.path.join(HERE, "buy_signals.json")) as fh:
+            for x in json.load(fh):
+                if str(x.get("time", ""))[:10] >= cutoff and x.get("ticker"):
+                    order.append(x["ticker"])
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    seen, out = set(), []
+    for t in order:
+        if t and t not in seen and t.replace(".", "").replace("-", "").isalpha():
+            seen.add(t)
+            out.append(t)
+    return out[:OPP_MAX_TICKERS]
+
+
+def _opp_daily(t, n):
+    """Completed daily bars: MACD histogram, 20-day average, normal volume, and today's volume so far."""
+    import yfinance as yf
+    h = yf.Ticker(t).history(period="8mo", auto_adjust=True, timeout=15)
+    if h is None or len(h) < 40:
+        return None
+    done = h[[d.date() < n.date() for d in h.index]]
+    c = done["Close"]
+    if len(c) < 40:
+        return None
+    macd = c.ewm(span=12).mean() - c.ewm(span=26).mean()
+    return {"hist": float((macd - macd.ewm(span=9).mean()).iloc[-1]),
+            "close": float(c.iloc[-1]), "sma20": float(c.rolling(20).mean().iloc[-1]),
+            "avgvol": float(done["Volume"].tail(20).mean()),
+            "todayvol": float(h["Volume"].iloc[-1]) if h.index[-1].date() == n.date() else None}
+
+
+def cmd_opportunities(words):
+    import alpaca_live
+    n = now()
+    if not market_day(n.date())["open"] or not (dtime(8, 30) <= n.time() < dtime(15, 0)):
+        reply("The market is closed, so there is no live move to scan. Try again between 8:30 AM and 3:00 PM on a trading day.")
+        return
+    extra = [w.upper() for w in (words or []) if w.isalpha()]
+    uni = _opp_universe(extra)
+    reply(f"Scanning {len(uni)} tickers (favorites + news from the last 2 days). Give it up to a minute.")
+    try:
+        tr = alpaca_live.trend(uni)
+    except Exception as e:
+        print(f"[opps] trend: {e}")
+        tr = {}
+    if not tr:
+        reply("Couldn't get live prices right now. Try again in a minute.")
+        return
+    frac = min(max(((n - n.replace(hour=8, minute=30, second=0, microsecond=0)).total_seconds() / 60) / 390, 0.1), 1.0)
+    good, near, moving = [], [], 0
+    for t in uni:
+        d = tr.get(t)
+        if not d or d.get("day") is None or abs(d["day"]) < OPP_MIN_MOVE or d["price"] < OPP_MIN_PRICE:
+            continue
+        moving += 1
+        day = d["day"]
+        cp = "C" if day > 0 else "P"
+        sign = 1 if cp == "C" else -1
+        m60 = (d.get("m60") or 0.0) * sign
+        m15 = (d.get("m15") or 0.0) * sign
+        try:
+            dd = _opp_daily(t, n)
+        except Exception as e:
+            print(f"[opps] {t}: {e}")
+            continue
+        if not dd or dd["avgvol"] < OPP_MIN_AVGVOL:
+            continue
+        volx = dd["todayvol"] / (dd["avgvol"] * frac) if dd["todayvol"] else None
+        up = cp == "C"
+        trend_ok = (dd["hist"] > 0) == up and (dd["close"] > dd["sma20"]) == up
+        try:
+            news = catalyst(t, cp)
+        except Exception:
+            news = None
+        fails = []
+        if abs(day) > OPP_MAX_MOVE:
+            fails.append(f"already {day:+.1%}, chasing")
+        if volx is None or volx < OPP_MIN_VOLX:
+            fails.append("volume " + ("unknown" if volx is None else f"only {volx:.1f}x"))
+        if not trend_ok:
+            fails.append("trend disagrees")
+        if m60 < -0.0015 or m15 < -0.0015:
+            fails.append("fading in the last hour")
+        rec = {"t": t, "cp": cp, "day": day, "volx": volx, "news": news, "fails": fails, "price": d["price"]}
+        (near if fails else good).append(rec)
+    good.sort(key=lambda r: (bool(r["news"]), r["volx"] or 0), reverse=True)
+    near.sort(key=lambda r: (len(r["fails"]), -abs(r["day"])))
+    out = []
+    if good:
+        out.append(f"{len(good)} setup(s) pass every check right now:")
+        for i, r in enumerate(good[:5], 1):
+            word = "CALL" if r["cp"] == "C" else "PUT"
+            out.append(f"{i}. {r['t']} {word} - {r['day']:+.1%} today on {r['volx']:.1f}x volume, trend agrees, "
+                       + (f"news: {r['news']}" if r["news"] else "no news catalyst (move only)"))
+        for r in good[:3]:
+            try:
+                out.append(contract_text(r["t"], cp=r["cp"]).strip())
+            except Exception as e:
+                print(f"[opps] contract {r['t']}: {e}")
+        out.append("Plan: swing it, about 3 days, stop -30% / target +40%. In testing, same-day trades lost about 7% on "
+                   "average; filtered signals held 3 days won about half the time. This is a checklist, not a prediction.")
+    else:
+        out.append(f"Nothing passes every check right now ({moving} of {len(uni)} tickers are moving 1%+).")
+    close = [r for r in near if "trend disagrees" not in r["fails"]][:4]
+    if close:
+        out.append("Close, but not yet:")
+        for r in close:
+            out.append(f"   {r['t']} {'CALL' if r['cp'] == 'C' else 'PUT'} {r['day']:+.1%}: " + "; ".join(r["fails"]))
+    if not can_trade(now()):
+        out.append(window_msg(now()))
+    reply("\n".join(out))
+
+
+# stock signals v1
+def _ss(fn):
+    def run(words):
+        import stocksignals
+        reply(getattr(stocksignals, fn)(words))
+    return run
+
+
 COMMANDS = {"buy": cmd_buy, "sell": cmd_sell, "drop": cmd_drop, "list": cmd_list,
-            "status": cmd_list, "cash": cmd_cash, "stats": cmd_stats, "pick": cmd_pick, "live": lambda w: cmd_live(w), "signal": lambda w: cmd_signal(w), "restricted": lambda w: cmd_restricted(w), "hold": lambda w: cmd_hold(w), "favorites": lambda w: cmd_favorites(w), "swing": lambda w: cmd_swing(w), "sameday": lambda w: cmd_sameday(w), "skip": lambda w: cmd_skip(w), "decisions": lambda w: cmd_decisions(w), "dip": lambda w: cmd_dip(w), "balance": cmd_balance, "scorecard": cmd_scorecard, "scoreboard": cmd_scoreboard, "news": cmd_news_verdicts, "nvda": cmd_nvda, "spy": cmd_spy, "watch": cmd_watch, "congress": cmd_congress,
+            "status": cmd_list, "cash": cmd_cash, "stats": cmd_stats, "pick": cmd_pick, "live": lambda w: cmd_live(w), "signal": lambda w: cmd_signal(w), "stocks": _ss("cmd_stocks"), "core": _ss("cmd_core"), "own": _ss("cmd_own"), "sold": _ss("cmd_sold"), "owned": _ss("cmd_owned"), "opportunities": lambda w: cmd_opportunities(w), "opps": lambda w: cmd_opportunities(w), "scan": lambda w: cmd_opportunities(w), "restricted": lambda w: cmd_restricted(w), "hold": lambda w: cmd_hold(w), "favorites": lambda w: cmd_favorites(w), "swing": lambda w: cmd_swing(w), "mute": lambda w: cmd_mute(w, True), "unmute": lambda w: cmd_mute(w, False), "sameday": lambda w: cmd_sameday(w), "skip": lambda w: cmd_skip(w), "decisions": lambda w: cmd_decisions(w), "dip": lambda w: cmd_dip(w), "balance": cmd_balance, "scorecard": cmd_scorecard, "scoreboard": cmd_scoreboard, "news": cmd_news_verdicts, "nvda": cmd_nvda, "spy": cmd_spy, "watch": cmd_watch, "congress": cmd_congress,
             "rules": lambda _: reply(RULES), "help": lambda _: reply(HELP)}
 
 
@@ -1415,7 +1598,20 @@ def parse_fidelity(text):
     return side, words
 
 
+# stock paste v1: a pasted Fidelity stock order is logged without typing 'own'
 def handle(text):
+    try:
+        import stocksignals
+        words = text.split()
+        if "filled" in text.lower() and stocksignals._order_text(words):
+            reply(stocksignals.cmd_own(words))
+            return
+    except Exception as e:
+        print(f"[stock paste] {e}")
+    return _handle_orig(text)
+
+
+def _handle_orig(text):
     if re.match(r"\s*check\b", text, re.I):
         try:
             cmd_check(text)
@@ -1478,6 +1674,8 @@ def check_positions():
         pos = load_positions()
         changed = False
         for p in pos:
+            if p.get("muted"):      # mute v1
+                continue
             try:
                 mid = option_mid(p["ticker"], p["expiry"], p["strike"], p["cp"], cache)
             except Exception as e:
@@ -1487,7 +1685,7 @@ def check_positions():
                 continue
             globals()["LAST_QUOTE_OK"] = time.time()
             pct, usd = net_pct_usd(p["entry"], mid, p["qty"])
-            stop = p.get("stop", STOP)            # swing v1: swing trades use a wider stop
+            stop = stop_for(p)            # swing v1 + cheap option mode v1
             targets = p.get("targets", TARGETS)
             swing = bool(p.get("swing"))
             soft_dn = abs(stop) / 2
@@ -1496,12 +1694,13 @@ def check_positions():
                 if not last or n - last >= timedelta(minutes=STOP_REPEAT_MIN):
                     again = " (still)" if last else ""
                     alert(f"{p['id']} is {pct:+.0%}{again}  (${abs(usd):,.0f} down)\n"
-                          f"{p['entry']:.2f} -> {mid:.2f} (bid). Rule says sell now.",
+                          f"{p['entry']:.2f} -> {mid:.2f} (bid). Rule says sell now."
+                          + (" Thin option: much of this loss is the spread and fees." if p["entry"] < CHEAP_PX else ""),
                           title=f"SELL: {p['ticker']} hit {stop:.0%}", priority=PRI_URGENT,
                           tags="rotating_light")
                     p["stop_last"] = n.isoformat(timespec="seconds")
                     changed = True
-            elif p["stop_last"] and pct > stop:
+            elif p["stop_last"] and pct > stop / 2:   # stop flicker v1: only reset after a real recovery, not one quote tick
                 p["stop_last"] = None
                 changed = True
             soft = p.setdefault("soft", [])
@@ -1541,7 +1740,7 @@ def check_positions():
 
 def live_watch():
     import alpaca_live
-    alpaca_live.watch(load_positions(), alert, now())
+    alpaca_live.watch([p for p in load_positions() if not p.get("muted")], alert, now())   # mute v1
 
 
 def cmd_live(words):
@@ -2655,8 +2854,8 @@ def main():
     if not load_favorites()[1]:
         reply("Welcome. Which 2 or 3 tickers do you want to follow closely? Reply like:  favorites SPY NVDA\n"
               "(Until you do, I follow SPY only.)")
-    daily = [Daily(8, 0, morning_brief), Daily(8, 35, check_expiries), Daily(15, 30, friday_scorecard, days=[4]), Daily(8, 40, earnings_watch), Daily(11, 0, tuesday_open, days=[0, 1]),
-             Daily(15, 10, end_of_day), Daily(8, 45, hold_due)]
+    daily = [Daily(9, 0, morning_brief), Daily(9, 5, check_expiries), Daily(15, 30, friday_scorecard, days=[4]), Daily(9, 10, earnings_watch), Daily(11, 0, tuesday_open, days=[0, 1]),
+             Daily(15, 10, end_of_day), Daily(9, 15, hold_due)]
     last_pos = last_nvda = last_live = 0.0
     nvda_zone = None
     while True:
@@ -2665,7 +2864,7 @@ def main():
             d.tick(n)
         run(lambda: flat_check(n))
         run(lambda: beat("tradebot", quote_ok=LAST_QUOTE_OK))
-        if market_open(n):
+        if market_open(n) and n.time() >= dtime(9, 0):   # nine am v1: stop/live alerts wait for 9:00 too
             run(lambda: dip_alert_tick(n))
             if time.time() - last_pos >= POLL_SEC:
                 last_pos = time.time()

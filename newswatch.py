@@ -137,7 +137,7 @@ def now():
     return datetime.now(TZ)
 
 
-CHECKINS = [(6, 0, "6 AM"), (8, 0, "8 AM"), (12, 0, "Noon"), (15, 0, "3 PM")]  # night digest v1: no 8 PM, added 6 AM
+CHECKINS = [(9, 0, "9 AM"), (12, 0, "Noon"), (15, 0, "3 PM")]  # nine am v1: nothing before 9:00
 
 
 def _hdr(text):
@@ -843,7 +843,7 @@ def handle(item):
             head = "\nYou HOLD this - consider your exit." if held else ""
             alert_signal(line + head + "\nPut signal: " + "; ".join(why) + _extra + earnings_line(t) + contract_text(t, cp="P") + "\n" + hist,
                   title=f"\U0001F53B PUT SIGNAL {t}: {EVENT_LABEL[ev]}", priority=5, tags="chart_with_downwards_trend",
-                  actions=check_actions(t, "P"))
+                  actions=check_actions(t, "P"), high=_is_high(strength, proven_dn, volx, chg, _extra))
             record_signal(t, ev, "P")
             return
         if held or watched:
@@ -884,7 +884,7 @@ def handle(item):
             pp = paper_open(t, ev)
             alert_signal(line + "\nBuy signal: " + "; ".join(why) + _extra + earnings_line(t) + pp + contract_text(t) + "\n" + hist,
                   title=f"\U0001F525 BUY SIGNAL {t}: {EVENT_LABEL[ev]}", priority=5, tags="fire",
-                  actions=check_actions(t))
+                  actions=check_actions(t), high=_is_high(strength, proven, volx, chg, _extra))
             record_signal(t, ev)
         elif strength >= 2 or proven or held or watched:
             note = "\nAlready up a lot today - careful chasing." if hot else ""
@@ -904,11 +904,44 @@ def _quiet_now():
 
 
 def _silent_now(n):
-    """8 PM to 6 AM, weekends and holidays: signals are held for the next check-in, not pushed."""
-    return n.time() >= dtime(20, 0) or n.time() < dtime(6, 0) or not market_day(n.date())["open"]
+    """8 PM to 9 AM, weekends and holidays: signals are held for the next check-in, not pushed."""   # nine am v1
+    return n.time() >= dtime(15, 0) or n.time() < dtime(9, 0) or not market_day(n.date())["open"]   # trade hours v1: signals only 9:00-3:00
 
 
-def alert_signal(msg, title, priority=5, tags=None, actions=None):
+HIGH_FILE = os.path.join(HERE, "high_signals.csv")
+
+
+def _is_high(strength, proven, volx, chg, extra):
+    """Top-tier setup: major news + proven track record + 3x volume + a 2-6% move (not chasing) + no model flags.
+    This is a checklist, not a probability."""
+    return bool(strength == 3 and proven and (volx or 0) >= 3.0 and chg is not None and 0.02 <= abs(chg) <= 0.06
+                and "Model flags" not in extra and "Not reported" not in extra)
+
+
+# stock signals v1
+OPTIONS_SIGNALS = False   # the stock bot replaced the news/options buy signals; set True to bring them back
+
+
+def alert_signal(msg, title, priority=5, tags=None, actions=None, **kw):
+    if not OPTIONS_SIGNALS:
+        digest_add(f"{'-' if 'PUT SIGNAL' in title else '+'} (options signals off) {title} - {msg.split(chr(10))[0][:140]}")
+        return
+    return _alert_signal_old(msg, title, priority, tags, actions, **kw)
+
+
+def _alert_signal_old(msg, title, priority=5, tags=None, actions=None, high=False):
+    n = now()
+    if high:
+        try:
+            with open(HIGH_FILE, "a") as f:
+                f.write(f"{n.isoformat(timespec='seconds')},{title[:80].replace(',', ' ')}\n")
+        except Exception as e:
+            print(f"[high log] {e}")
+        if market_day(n.date())["open"] and dtime(8, 30) <= n.time() < dtime(9, 0):
+            msg = ("HIGH CONVICTION: major news, proven pattern, 3x+ volume, no model flags. It is before 9:00 AM, "
+                   "so it can be choppy; options open 8:30. Your call.\n\n" + msg)
+            alert(msg, "HIGH CONVICTION " + title, priority=5, tags=tags, now_please=True, actions=actions)
+            return
     if _silent_now(now()):
         mark = "-" if "PUT SIGNAL" in title else "+"
         digest_add(f"{mark} OVERNIGHT: {title} - {msg.split(chr(10))[0][:140]}")
@@ -1200,12 +1233,26 @@ from market_extras import contract_text
 INFO_TO_DIGEST = True    # news heads-ups on tickers you do NOT hold go to the digest, not your phone
 
 
+HELD_SENT = os.path.join(HERE, "held_sent.json")
+
+
 def info_alert(msg, title, priority=3, tags=None, held=False):
     """Unvalidated heads-ups. Held tickers still ping you (exit warnings); everything else waits for the digest."""
-    if INFO_TO_DIGEST and not held:
-        digest_add(f"~ {title}: " + msg.split("\n")[0][:140])
-        return
-    alert(msg, title=title, priority=priority, tags=tags)
+    # info fix v1: below priority 5 the normal alert() sends it to the digest in the format the check-in sorts by
+    # held hours v1: held-ticker heads-ups ping only 9:00-3:00 on market days, and each news type once a day
+    pr = priority if (held or not INFO_TO_DIGEST) else min(priority, 4)
+    if held and pr >= 5:
+        n = now()
+        live = market_day(n.date())["open"] and dtime(9, 0) <= n.time() < dtime(15, 0)
+        if not live:
+            pr = 4
+        key = f"{n.date().isoformat()}|{title}|{'push' if live else 'digest'}"
+        sent = load_json(HELD_SENT, [])
+        if key in sent:
+            print(f"[held] repeat skipped: {title}")
+            return
+        save_json(HELD_SENT, [k for k in sent if k.startswith(n.date().isoformat())] + [key])
+    alert(msg, title=title, priority=pr, tags=tags)
 
 
 def scan():
@@ -1244,6 +1291,23 @@ def scan():
 
 
 # ---------------------------------------------------------------- watching activity
+# watch gate v1
+WATCH_LATE = 0.05      # takeover-watch signals when the stock is already up more than this today are held back
+
+
+def _watch_signal_ok(t, w, msgs, chg, ratio):
+    """Takeover-watch 'strong' hits get the same checks as news signals. Returns (send, extra_text, why_not)."""
+    held = t in held_tickers()
+    if _repeat_signal(t, "unusual_activity", "C"):
+        return False, "", "already sent for this ticker recently"
+    if state()["alerts"] >= MAX_ALERTS_DAY:
+        return False, "", "daily alert cap"
+    if chg > WATCH_LATE and not held:
+        return False, "", f"late, already up {chg:+.1%} today"
+    ok, extra = pre_send(t, "unusual_activity", "C", f"{t}: {w.get('reason', '')}", "; ".join(msgs), chg, ratio, held)
+    return ok, extra, "" if ok else "trend or model said no"
+
+
 def check_activity():
     import yfinance as yf
     n = now()
@@ -1296,11 +1360,20 @@ def check_activity():
                     live[t]["last_event"] = now().isoformat(timespec="seconds")
             strong = (vol_hit and call_hit) or (vol_hit and chg > 0.02)
             if strong:
-                pp = paper_open(t, "unusual_activity")
-                alert("\n".join(msgs) + f"\nOn watch since {w['added'][:10]}: {w['reason']}.\n"
-                      "Buy signal: unusual buying on a takeover-watch stock. Look now." + earnings_line(t) + pp,
-                      title=f"\U0001F525 BUY SIGNAL {t}: unusual activity", priority=5, tags="fire",
-                      actions=check_actions(t))
+                _ok, _extra, _why = _watch_signal_ok(t, w, msgs, chg, ratio)
+                if not _ok:
+                    print(f"[watch gate] held back {t}: {_why}")
+                    digest_add(f"+ watch signal held back ({_why}): {t} " + " | ".join(msgs) + _extra.replace("\n", " | "))
+                else:
+                    st = state()
+                    st["alerts"] += 1
+                    save_json(STATE_FILE, st)
+                    pp = paper_open(t, "unusual_activity")
+                    alert_signal("\n".join(msgs) + f"\nOn watch since {w['added'][:10]}: {w['reason']}.\n"
+                                 "Buy signal: unusual buying on a takeover-watch stock." + _extra + earnings_line(t) + pp,
+                                 title=f"\U0001F525 BUY SIGNAL {t}: unusual activity", priority=5, tags="fire",
+                                 actions=check_actions(t))
+                    record_signal(t, "unusual_activity")
             else:
                 info_alert("\n".join(msgs) + f"\nOn watch since {w['added'][:10]}: {w['reason']}.",
                            title=f"\U0001F6A8 {t}: unusual activity", priority=3, held=(t in held_tickers()))
@@ -1649,7 +1722,7 @@ def main():
             slot = f"{n.date()}-{hh}"
             if dtime(hh, mm) <= n.time() < dtime(hh, 59) and slot not in sent_checkins:
                 sent_checkins.add(slot)
-                if label in ("6 AM", "8 AM"):
+                if label in ("9 AM",):
                     try:
                         scan()
                         last_scan = time.time()

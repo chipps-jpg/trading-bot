@@ -117,22 +117,26 @@ def watch(positions, alert, n):
         dlt = abs(oq["delta"]) if oq and oq.get("delta") else DELTA
         est = estimate(p, r["ref"], price, dlt)
         chg = price / r["ref"] - 1
+        _stp = p.get("stop", -0.20)                      # cheap option mode v1: same stop level as the bot's stop alert
+        if p.get("entry", 1) < 0.50:
+            _stp = min(_stp, -0.40)
+        _sc = abs(_stp) / 0.20
         body = (f"{p['id']}: {p['ticker']} is ${price:.2f}, {chg:+.1%} since you logged it.\n"
                 f"Rough option estimate: about {est:+.0%} (stock move x {dlt:.2f}). "
                 f"Check the live quote in Fidelity.")
         last = datetime.fromisoformat(r["last"]) if r.get("last") else None
-        if est <= -STOPEST:
+        if est <= -STOPEST * _sc:
             if not last or n - last >= timedelta(minutes=REPEAT_MIN):
-                alert(body + "\nThis is around your -20% stop. Rule says sell.",
+                alert(body + f"\nThis is around your {_stp:.0%} stop. Rule says sell.",
                       title=f"LIVE: {p['ticker']} near your stop", priority=5, tags="rotating_light")
                 r["level"], r["last"] = 2, n.isoformat(timespec="seconds")
                 changed = True
-        elif est <= -WARN and r["level"] < 1:
-            alert(body + "\nApproaching your stop. Decide now, not at -20%.",
+        elif est <= -WARN * _sc and r["level"] < 1:
+            alert(body + f"\nApproaching your stop. Decide now, not at {_stp:.0%}.",
                   title=f"LIVE: {p['ticker']} moving against you", priority=4, tags="warning")
             r["level"], r["last"] = 1, n.isoformat(timespec="seconds")
             changed = True
-        elif est > -REARM and r["level"]:
+        elif est > -REARM * _sc and r["level"]:
             r["level"], r["last"] = 0, None
             changed = True
     if changed:
